@@ -198,7 +198,7 @@ readonly class SqlEventStore implements EventStore
     #[Override]
     public function pruneProcessedEvents(
         CarbonInterval $olderThan = new CarbonInterval(days: 30),
-        int $batchSize = 1000,
+        int $batchSize = 100,
     ): int {
         if ($batchSize < 1) {
             throw new InvalidArgumentException("batchSize must be at least 1, got $batchSize");
@@ -279,34 +279,36 @@ readonly class SqlEventStore implements EventStore
         return $stmt->fetchAll(PDO::FETCH_COLUMN);
     }
 
-    /** @param list<string> $ids */
+    /**
+     * Deletes per id: MySQL can answer an IN list on a small table with a full scan, which locks every
+     * row and deadlocks with publishers.
+     *
+     * @param list<string> $ids
+     */
     private function deleteEvents(PDO $connection, array $ids): int
     {
         if ($ids === []) {
             return 0;
         }
 
-        $placeholders = implode(', ', array_fill(0, count($ids), '?'));
-
         $connection->beginTransaction();
 
         try {
-            $connection->prepare(
-                "DELETE FROM {$this->table('event_outbox_redelivery')} WHERE event_id IN ({$placeholders})",
-            )->execute($ids);
+            $deleteRedeliveries = $connection->prepare("DELETE FROM {$this->table('event_outbox_redelivery')} WHERE event_id = :id");
+            $deleteStatuses = $connection->prepare("DELETE FROM {$this->table('event_outbox_status')} WHERE event_id = :id");
+            $deleteEvent = $connection->prepare("DELETE FROM {$this->table('event_outbox')} WHERE id = :id");
 
-            $connection->prepare(
-                "DELETE FROM {$this->table('event_outbox_status')} WHERE event_id IN ({$placeholders})",
-            )->execute($ids);
-
-            $stmt = $connection->prepare(
-                "DELETE FROM {$this->table('event_outbox')} WHERE id IN ({$placeholders})",
-            );
-            $stmt->execute($ids);
+            $deleted = 0;
+            foreach ($ids as $id) {
+                $deleteRedeliveries->execute(['id' => $id]);
+                $deleteStatuses->execute(['id' => $id]);
+                $deleteEvent->execute(['id' => $id]);
+                $deleted += $deleteEvent->rowCount();
+            }
 
             $connection->commit();
 
-            return $stmt->rowCount();
+            return $deleted;
         } catch (Throwable $e) {
             $this->rollBackIfActive($connection);
 

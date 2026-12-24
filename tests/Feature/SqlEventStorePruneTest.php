@@ -66,6 +66,14 @@ class SqlEventStorePruneTest extends TestCase
         self::assertSame([$event->id], $this->eventIdsPerTable()['event_outbox']);
     }
 
+    public function test_counts_the_age_of_a_scheduled_event_from_the_moment_it_was_due(): void
+    {
+        $event = $this->givenEvent(RawEventStatus::processed, daysOld: 29, createdDaysAgo: 60);
+
+        self::assertSame(0, $this->store->pruneProcessedEvents(CarbonInterval::days(30)));
+        self::assertSame([$event->id], $this->eventIdsPerTable()['event_outbox']);
+    }
+
     public function test_deletes_events_older_than_30_days_by_default(): void
     {
         $this->givenEvent(RawEventStatus::processed, daysOld: 31);
@@ -190,16 +198,15 @@ class SqlEventStorePruneTest extends TestCase
         $this->store->pruneProcessedEvents(CarbonInterval::days(30), batchSize: 0);
     }
 
-    private function givenEvent(RawEventStatus $status, int $daysOld): RawEvent
+    private function givenEvent(RawEventStatus $status, int $daysOld, ?int $createdDaysAgo = null): RawEvent
     {
-        $publishedAt = CarbonImmutable::now()->subDays($daysOld);
         $event = RawEvent::retrieve(
             id: uniqid(),
             name: 'order.placed',
             status: $status,
             payload: [],
-            createdAt: $publishedAt,
-            publishAt: $publishedAt,
+            createdAt: CarbonImmutable::now()->subDays($createdDaysAgo ?? $daysOld),
+            publishAt: CarbonImmutable::now()->subDays($daysOld),
         );
         $this->store->add($event);
 

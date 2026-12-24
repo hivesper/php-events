@@ -515,7 +515,7 @@ Same threshold guidance and same idempotency requirement as `recoverStuckEvents`
 ### Pruning old events
 
 Processed events stay in the tables until you delete them.
-`EventStore::pruneProcessedEvents(CarbonInterval $olderThan, int $batchSize = 1000): int` deletes
+`EventStore::pruneProcessedEvents(CarbonInterval $olderThan, int $batchSize = 100): int` deletes
 `processed` events whose `publish_at` is older than `$olderThan`, along with their rows in
 `event_outbox_status` and `event_outbox_redelivery`. It returns the number of events it deleted.
 
@@ -634,7 +634,7 @@ class MyEventStore implements EventStore
     public function recoverStuckEvents(CarbonInterval $olderThan): int  { return 0; /* No rows to recover when there's no `processing` state. */ }
     public function pruneProcessedEvents(
         CarbonInterval $olderThan = new CarbonInterval(days: 30),
-        int $batchSize = 1000,
+        int $batchSize = 100,
     ): int { return 0; /* Nothing to delete when processed events aren't kept. */ }
 }
 ```

@@ -36,7 +36,7 @@ class InMemoryEventStore implements EventStore
 
     #[Override] public function pruneProcessedEvents(
         CarbonInterval $olderThan = new CarbonInterval(days: 30),
-        int $batchSize = 1000,
+        int $batchSize = 100,
     ): int {
         return 0;
     }
