@@ -127,7 +127,7 @@ $processor->process($store);
 
 ## Scheduled jobs
 
-A production deployment runs four scheduled jobs against this library. They touch
+A production deployment runs five scheduled jobs against this library. They touch
 mostly-disjoint tables and rows, so they can run in parallel without contending.
 
 | Job | Recommended cadence | What it does |
@@ -136,16 +136,18 @@ mostly-disjoint tables and rows, so they can run in parallel without contending.
 | `$redeliveryProcessor->process($redeliveryStore)` | Every minute | Drains all currently-due retries from `event_outbox_redelivery` (transitions each to `dispatching` and back). Loops internally until empty. See [Automatic retry & failure tracking](#automatic-retry--failure-tracking). |
 | `$eventStore->recoverStuckEvents(CarbonInterval::minutes(30))` | Every 5–15 minutes | Resets `event_outbox` rows wedged in `processing` (worker crash victims) back to `pending`. Threshold should be comfortably longer than your longest healthy dispatch — see [Recovering stuck events](#recovering-stuck-events). |
 | `$redeliveryStore->recoverStuckRedeliveries(CarbonInterval::minutes(30))` | Every 5–15 minutes | Resets `event_outbox_redelivery` rows wedged in `dispatching` (worker crash victims) back to `pending_retry`. Same threshold guidance as above. |
+| `$eventStore->pruneProcessedEvents(CarbonInterval::days(30))` | Daily | Deletes old `processed` events with their audit and redelivery rows, in small batches. See [Pruning old events](#pruning-old-events). |
 
-`recoverStuckEvents` and `recoverStuckRedeliveries` live on the `EventStore` and
-`RedeliveryStore` interfaces, so recovery jobs can type-hint against the interface. Only the SQL
-implementations do meaningful work — `InMemoryEventStore::recoverStuckEvents()` returns `0`
-(there is no persisted `processing` state to recover from).
+`recoverStuckEvents`, `recoverStuckRedeliveries` and `pruneProcessedEvents` live on the `EventStore`
+and `RedeliveryStore` interfaces, so these jobs can type-hint against the interface. Only the SQL
+implementations do meaningful work — `InMemoryEventStore::recoverStuckEvents()` and
+`InMemoryEventStore::pruneProcessedEvents()` return `0` (nothing is persisted to recover or delete).
 
-The four jobs do not compete for the same rows:
+The five jobs do not compete for the same rows:
 
 - `EventProcessor::process()` reads `event_outbox` rows in `pending`; `recoverStuckEvents()` reads rows in `processing` — disjoint by status filter.
 - `RedeliveryProcessor::process()` reads `event_outbox_redelivery` rows in `pending_retry` and claims by transitioning to `dispatching`; `recoverStuckRedeliveries()` reads rows in `dispatching` — disjoint by status filter.
+- `pruneProcessedEvents()` only touches `event_outbox` rows in `processed`, and skips an event as long as one of its redeliveries has not `succeeded`.
 - The redelivery and event tables are separate.
 - The lock from `SELECT ... FOR UPDATE SKIP LOCKED` is held through each claim, so concurrent workers running the same job never claim the same row either.
 
@@ -510,6 +512,29 @@ $recovered = $redeliveryStore->recoverStuckRedeliveries(CarbonInterval::minutes(
 
 Same threshold guidance and same idempotency requirement as `recoverStuckEvents`.
 
+### Pruning old events
+
+Processed events stay in the tables until you delete them.
+`EventStore::pruneProcessedEvents(CarbonInterval $olderThan, int $batchSize = 100): int` deletes
+`processed` events whose `publish_at` is older than `$olderThan`, along with their rows in
+`event_outbox_status` and `event_outbox_redelivery`. It returns the number of events it deleted.
+
+```php
+// In a daily cron task. The age defaults to 30 days:
+$pruned = $store->pruneProcessedEvents();
+
+// Or choose your own:
+$pruned = $store->pruneProcessedEvents(CarbonInterval::days(90));
+```
+
+- **Unfinished events stay:** `pending` and `processing` events are never deleted, and neither is an
+  event with a redelivery in `pending_retry`, `dispatching` or `failed`. Once a failed dispatch is
+  retried and succeeds, the next run deletes the event.
+- **Small batches:** every batch of `$batchSize` events commits in its own transaction, so workers and
+  publishers carry on as normal during a big first run.
+- **Both schemas are required:** the query reads `event_outbox_redelivery`, so create that table even
+  if you don't use `SqlRedeliveryStore`.
+
 ---
 
 ## EventSubscriberMap
@@ -597,8 +622,8 @@ class MyProcessor implements EventProcessor
 ### Custom EventStore
 
 If you implement your own `EventStore`, you need to satisfy `add()`, `next()`, `markProcessed()`,
-and `recoverStuckEvents()`. For an in-memory or queue-style store with no persisted `processing`
-status, the last two collapse to no-ops:
+`recoverStuckEvents()` and `pruneProcessedEvents()`. For an in-memory or queue-style store with no
+persisted status, the last three collapse to no-ops:
 
 ```php
 class MyEventStore implements EventStore
@@ -607,6 +632,10 @@ class MyEventStore implements EventStore
     public function next(): ?RawEvent                                   { /* ... */ }
     public function markProcessed(RawEvent $event): void                { /* No-op when there's no persisted status to flip. */ }
     public function recoverStuckEvents(CarbonInterval $olderThan): int  { return 0; /* No rows to recover when there's no `processing` state. */ }
+    public function pruneProcessedEvents(
+        CarbonInterval $olderThan = new CarbonInterval(days: 30),
+        int $batchSize = 100,
+    ): int { return 0; /* Nothing to delete when processed events aren't kept. */ }
 }
 ```
 

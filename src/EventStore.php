@@ -20,4 +20,14 @@ interface EventStore
 
     /** Resets events wedged in `processing` back to `pending`; returns the count recovered. */
     public function recoverStuckEvents(CarbonInterval $olderThan): int;
+
+    /**
+     * Deletes `processed` events older than $olderThan together with their audit and redelivery
+     * rows; returns the count of events deleted. An event with a redelivery that has not succeeded
+     * is kept.
+     */
+    public function pruneProcessedEvents(
+        CarbonInterval $olderThan = new CarbonInterval(days: 30),
+        int $batchSize = 100,
+    ): int;
 }
