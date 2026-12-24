@@ -28,4 +28,11 @@ class CapturingEventStore implements EventStore
     {
         return 0;
     }
+
+    #[Override] public function pruneProcessedEvents(
+        CarbonInterval $olderThan = new CarbonInterval(days: 30),
+        int $batchSize = 1000,
+    ): int {
+        return 0;
+    }
 }

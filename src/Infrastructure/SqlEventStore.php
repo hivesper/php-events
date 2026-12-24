@@ -5,6 +5,7 @@ namespace Vesper\Tool\Event\Infrastructure;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterval;
 use Closure;
+use InvalidArgumentException;
 use Override;
 use PDO;
 use Throwable;
@@ -186,6 +187,35 @@ readonly class SqlEventStore implements EventStore
         }
     }
 
+    /**
+     * Delete `processed` events whose publish_at is older than $olderThan, together with their rows
+     * in event_outbox_status and event_outbox_redelivery. An event with a redelivery that is still
+     * due, in flight or permanently failed is kept with all of its rows. Every batch commits in its
+     * own transaction, so locks stay short and an interrupted run keeps what it already deleted.
+     * Returns the number of events deleted. Call from a separate scheduled job; safe to run
+     * alongside the workers. Requires the event_outbox_redelivery table.
+     */
+    #[Override]
+    public function pruneProcessedEvents(
+        CarbonInterval $olderThan = new CarbonInterval(days: 30),
+        int $batchSize = 1000,
+    ): int {
+        if ($batchSize < 1) {
+            throw new InvalidArgumentException("batchSize must be at least 1, got $batchSize");
+        }
+
+        $connection = $this->connection();
+        $thresholdAt = CarbonImmutable::now()->sub($olderThan)->format('Y-m-d H:i:s.u');
+        $pruned = 0;
+
+        do {
+            $ids = $this->fetchPrunableIds($connection, $thresholdAt, $batchSize);
+            $pruned += $this->deleteEvents($connection, $ids);
+        } while (count($ids) === $batchSize);
+
+        return $pruned;
+    }
+
     private function connection(): PDO
     {
         return $this->connection instanceof Closure
@@ -224,6 +254,64 @@ readonly class SqlEventStore implements EventStore
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
         return $row === false ? null : $row;
+    }
+
+    /** @return list<string> */
+    private function fetchPrunableIds(PDO $connection, string $thresholdAt, int $limit): array
+    {
+        $stmt = $connection->prepare(
+            <<<SQL
+                    SELECT e.id FROM {$this->table('event_outbox')} e
+                    WHERE e.status = 'processed'
+                      AND e.publish_at < :threshold
+                      AND NOT EXISTS (
+                        SELECT 1 FROM {$this->table('event_outbox_redelivery')} r
+                        WHERE r.event_id = e.id
+                          AND r.status <> 'succeeded'
+                      )
+                    ORDER BY e.publish_at
+                    LIMIT {$limit}
+                SQL,
+        );
+        $stmt->execute(['threshold' => $thresholdAt]);
+
+        /** @var list<string> */
+        return $stmt->fetchAll(PDO::FETCH_COLUMN);
+    }
+
+    /** @param list<string> $ids */
+    private function deleteEvents(PDO $connection, array $ids): int
+    {
+        if ($ids === []) {
+            return 0;
+        }
+
+        $placeholders = implode(', ', array_fill(0, count($ids), '?'));
+
+        $connection->beginTransaction();
+
+        try {
+            $connection->prepare(
+                "DELETE FROM {$this->table('event_outbox_redelivery')} WHERE event_id IN ({$placeholders})",
+            )->execute($ids);
+
+            $connection->prepare(
+                "DELETE FROM {$this->table('event_outbox_status')} WHERE event_id IN ({$placeholders})",
+            )->execute($ids);
+
+            $stmt = $connection->prepare(
+                "DELETE FROM {$this->table('event_outbox')} WHERE id IN ({$placeholders})",
+            );
+            $stmt->execute($ids);
+
+            $connection->commit();
+
+            return $stmt->rowCount();
+        } catch (Throwable $e) {
+            $this->rollBackIfActive($connection);
+
+            throw $e;
+        }
     }
 
     private function insertStatusAudit(PDO $connection, string $eventId, string $status, ?string $errorMessage = null): void

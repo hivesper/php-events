@@ -1,28 +1,13 @@
 # Roadmap
 
 Known limitations and planned work. The transactional outbox, per-listener
-redelivery, ignored-exceptions skip-list and stuck-events recovery are shipped
-and stable. Everything below is intentionally deferred until real usage shapes
+redelivery, ignored-exceptions skip-list, stuck-events recovery and pruning of
+old events are shipped and stable. Everything below is intentionally deferred until real usage shapes
 the design — items are listed in roughly the order we expect to need them.
 
 ## Operational concerns
 
 These matter once the library is running in production for a while.
-
-### Audit table pruning
-
-`event_outbox_status` appends a row per status transition and never shrinks.
-`event_outbox_redelivery` keeps `succeeded` and `failed` rows forever. At
-modest volume this is fine — at scale the audit table is the first thing to
-get heavy.
-
-**Likely shape:** `SqlEventStore::pruneAuditRowsOlderThan(CarbonInterval $age,
-int $batchSize = 1000): int` and a matching method on the redelivery tracker.
-Called from a daily cron. Deletes in bounded batches to keep the lock window
-short.
-
-**Trigger:** when the audit table crosses some millions of rows or shows up
-in slow-query logs.
 
 ### Metric / observability hooks
 

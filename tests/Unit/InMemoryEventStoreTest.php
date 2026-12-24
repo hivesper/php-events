@@ -80,4 +80,9 @@ class InMemoryEventStoreTest extends TestCase
 
         self::assertNull($this->store->next());
     }
+
+    public function test_prune_processed_events_has_nothing_to_delete(): void
+    {
+        self::assertSame(0, $this->store->pruneProcessedEvents());
+    }
 }
